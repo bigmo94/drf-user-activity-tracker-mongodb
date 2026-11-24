@@ -1,11 +1,11 @@
 """The background thread must save every log it can, never block requests and never stop running."""
+import threading
 from unittest import mock
 
 import bson
 from django.test import override_settings
-from pymongo.errors import BulkWriteError, DocumentTooLarge, ServerSelectionTimeoutError
+from pymongo.errors import BulkWriteError, DocumentTooLarge, OperationFailure, ServerSelectionTimeoutError
 
-from drf_user_activity_tracker_mongodb import utils
 from drf_user_activity_tracker_mongodb.insert_log_into_database import InsertLogIntoDatabase
 from drf_user_activity_tracker_mongodb.utils import MyCollection
 from tests.base import MongoTestCase
@@ -29,9 +29,11 @@ class LoggerThreadTests(MongoTestCase):
 
     def setUp(self):
         super().setUp()
-        patcher = mock.patch.object(MyCollection, "save", pymongo_like_save)
-        patcher.start()
-        self.addCleanup(patcher.stop)
+        for patcher in (mock.patch.object(MyCollection, "save", pymongo_like_save),
+                        # Index maintenance has its own tests; keep its thread out of these.
+                        mock.patch.object(InsertLogIntoDatabase, "_start_index_maintenance")):
+            patcher.start()
+            self.addCleanup(patcher.stop)
 
     def test_put_never_blocks_and_drops_logs_when_full(self):
         thread = InsertLogIntoDatabase()
@@ -118,50 +120,106 @@ class LoggerThreadTests(MongoTestCase):
         self.assertEqual(len(logs.output), 2)
 
 
-class RetentionTests(MongoTestCase):
+class IndexTests(MongoTestCase):
 
-    def retention_index(self):
-        return self.collection.index_information().get(utils.RETENTION_INDEX_NAME)
+    def maintain_indexes(self, **settings_overrides):
+        """Run a flush and wait for the index thread it starts (index builds don't block flushes)."""
+        thread = InsertLogIntoDatabase()
+        with override_settings(**settings_overrides):
+            thread.flush()
+            if thread._index_thread is not None:
+                thread._index_thread.join(10)
+        return thread
 
-    def test_no_retention_by_default(self):
-        InsertLogIntoDatabase().flush()
-        self.assertIsNone(self.retention_index())
+    def indexes(self):
+        return self.collection.index_information()
+
+    def test_indexes_for_every_query_are_created(self):
+        self.maintain_indexes()
+
+        indexes = self.indexes()
+        self.assertEqual(indexes["drf_activity_tracker_created_time"]["key"], [("created_time", 1)])
+        self.assertEqual(indexes["drf_activity_tracker_user_id"]["key"], [("user_id", 1), ("created_time", -1)])
+        self.assertEqual(indexes["drf_activity_tracker_url_name"]["key"], [("url_name", 1), ("created_time", -1)])
+        self.assertNotIn("expireAfterSeconds", indexes["drf_activity_tracker_created_time"])
+
+    def test_indexes_are_created_once_per_process(self):
+        thread = self.maintain_indexes()
+        with mock.patch("drf_user_activity_tracker_mongodb.insert_log_into_database.ensure_indexes") as ensure:
+            thread.flush()
+        ensure.assert_not_called()
+
+    def test_saving_logs_does_not_wait_for_index_builds(self):
+        building = threading.Event()
+        finished = threading.Event()
+
+        def slow_ensure_indexes(collection, seconds):
+            building.set()
+            finished.wait(10)
+
+        thread = InsertLogIntoDatabase()
+        thread.put_log_data(log())
+        with mock.patch("drf_user_activity_tracker_mongodb.insert_log_into_database.ensure_indexes",
+                        side_effect=slow_ensure_indexes):
+            thread.flush()
+            self.assertTrue(building.wait(10))
+            self.assertEqual(self.collection.count_documents({}), 1)  # saved while the build is running
+            finished.set()
+            thread._index_thread.join(10)
+
+    def test_existing_index_with_the_same_fields_is_reused(self):
+        self.collection.create_index([("user_id", 1), ("created_time", -1)], name="my_user_index")
+        self.maintain_indexes()
+        indexes = self.indexes()
+        self.assertIn("my_user_index", indexes)
+        self.assertNotIn("drf_activity_tracker_user_id", indexes)
+
+    def test_other_indexes_are_not_touched(self):
+        self.collection.create_index("status_code", name="by_status")
+        self.maintain_indexes(DRF_ACTIVITY_TRACKER_RETENTION_DAYS=7)
+        self.maintain_indexes()
+        self.assertIn("by_status", self.indexes())
 
     def test_retention_is_added_changed_and_removed(self):
-        with override_settings(DRF_ACTIVITY_TRACKER_RETENTION_DAYS=30):
-            InsertLogIntoDatabase().flush()
-        index = self.retention_index()
+        self.maintain_indexes(DRF_ACTIVITY_TRACKER_RETENTION_DAYS=30)
+        index = self.indexes()["drf_activity_tracker_created_time"]
         self.assertEqual(index["key"], [("created_time", 1)])
         self.assertEqual(index["expireAfterSeconds"], 30 * 24 * 60 * 60)
 
-        with override_settings(DRF_ACTIVITY_TRACKER_RETENTION_DAYS=0.5):
-            InsertLogIntoDatabase().flush()
-        self.assertEqual(self.retention_index()["expireAfterSeconds"], 12 * 60 * 60)
+        self.maintain_indexes(DRF_ACTIVITY_TRACKER_RETENTION_DAYS=0.5)
+        self.assertEqual(self.indexes()["drf_activity_tracker_created_time"]["expireAfterSeconds"], 12 * 60 * 60)
 
-        InsertLogIntoDatabase().flush()  # setting removed
-        self.assertIsNone(self.retention_index())
+        self.maintain_indexes()  # setting removed: logs are kept forever, the index stays for queries
+        self.assertNotIn("expireAfterSeconds", self.indexes()["drf_activity_tracker_created_time"])
 
-    def test_other_indexes_are_not_touched(self):
-        self.collection.create_index("user_id", name="by_user")
-        with override_settings(DRF_ACTIVITY_TRACKER_RETENTION_DAYS=7):
-            InsertLogIntoDatabase().flush()
-        InsertLogIntoDatabase().flush()
-        self.assertIn("by_user", self.collection.index_information())
+    def test_retention_is_not_applied_over_an_existing_created_time_index(self):
+        self.collection.create_index([("created_time", 1)], name="my_time_index")
+        with self.assertLogs("error", "WARNING") as logs:
+            self.maintain_indexes(DRF_ACTIVITY_TRACKER_RETENTION_DAYS=7)
+        self.assertIn("my_time_index", logs.output[0])
+        self.assertNotIn("expireAfterSeconds", self.indexes()["my_time_index"])
 
-    @override_settings(DRF_ACTIVITY_TRACKER_RETENTION_DAYS=-1)
     def test_invalid_retention_is_ignored(self):
         with self.assertLogs("error", "WARNING"):
-            InsertLogIntoDatabase().flush()
-        self.assertIsNone(self.retention_index())
+            self.maintain_indexes(DRF_ACTIVITY_TRACKER_RETENTION_DAYS=-1)
+        self.assertNotIn("expireAfterSeconds", self.indexes()["drf_activity_tracker_created_time"])
 
-    @override_settings(DRF_ACTIVITY_TRACKER_RETENTION_DAYS=7)
-    def test_retention_is_retried_when_mongodb_is_unreachable(self):
-        thread = InsertLogIntoDatabase()
-        with mock.patch("drf_user_activity_tracker_mongodb.insert_log_into_database.apply_retention_policy",
-                        side_effect=ServerSelectionTimeoutError("down")), \
-                self.assertLogs("error", "ERROR"):
-            thread.flush()
-        self.assertIsNone(self.retention_index())
+    def test_retried_when_mongodb_is_unreachable(self):
+        with mock.patch("drf_user_activity_tracker_mongodb.insert_log_into_database.ensure_indexes",
+                        side_effect=ServerSelectionTimeoutError("down")):
+            thread = self.maintain_indexes()
+        self.assertNotIn("drf_activity_tracker_user_id", self.indexes())
 
         thread.flush()
-        self.assertEqual(self.retention_index()["expireAfterSeconds"], 7 * 24 * 60 * 60)
+        thread._index_thread.join(10)
+        self.assertIn("drf_activity_tracker_user_id", self.indexes())
+
+    def test_missing_privilege_is_reported_once(self):
+        denied = OperationFailure("not authorized to create indexes", code=13)
+        with mock.patch("drf_user_activity_tracker_mongodb.insert_log_into_database.ensure_indexes",
+                        side_effect=denied) as ensure, self.assertLogs("error", "ERROR") as logs:
+            thread = self.maintain_indexes()
+            thread.flush()
+        self.assertEqual(ensure.call_count, 1)
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn("OperationFailure", logs.output[0])

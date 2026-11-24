@@ -173,8 +173,26 @@ By default logs are kept forever. Set `DRF_ACTIVITY_TRACKER_RETENTION_DAYS` to h
 ```python
 DRF_ACTIVITY_TRACKER_RETENTION_DAYS = 90  # Default to None (keep logs forever).
 ```
-It works with a MongoDB TTL index on `created_time` named `drf_activity_tracker_retention`, created by the background thread. Changing the value updates the index and removing the setting removes it; your other indexes are not touched.
+It works by making the package's `created_time` index (see [Indexes](#indexes)) a MongoDB TTL index. Changing the value updates it and removing the setting stops the deletion; your other indexes are not touched.
 Note: When you enable it, existing logs older than the retention period are deleted too. MongoDB removes expired logs in the background, about once a minute.
+
+### Indexes
+The package creates the indexes its admin pages and history APIs need, so they stay fast as logs grow. They are created once per process by a background thread, which never delays saving logs or your requests.
+
+| Index name | Fields | Used by |
+| --- | --- | --- |
+| `drf_activity_tracker_created_time` | `created_time` | Newest-first lists without filters, date filters, retention |
+| `drf_activity_tracker_user_id` | `user_id`, `created_time` (descending) | User history API, admin search by user ID, admin-history API filtered by user |
+| `drf_activity_tracker_url_name` | `url_name`, `created_time` (descending) | Admin page and admin-history API filtered by URL name |
+
+* Only these three indexes are ever changed by the package. If your collection already has an index on the same fields under another name, it is used instead and left alone.
+* The first time, building them on a large existing collection can take a while. MongoDB builds them without blocking reads and writes.
+* The MongoDB user needs the `createIndex` privilege. If it is missing, an error is logged once and logging keeps working; you or your DBA can create the indexes by hand in `mongosh`:
+```javascript
+db.<collection_name>.createIndex({created_time: 1}, {name: "drf_activity_tracker_created_time"})
+db.<collection_name>.createIndex({user_id: 1, created_time: -1}, {name: "drf_activity_tracker_user_id"})
+db.<collection_name>.createIndex({url_name: 1, created_time: -1}, {name: "drf_activity_tracker_url_name"})
+```
 
 ### Maximum body size
 Request bodies and responses larger than `DRF_ACTIVITY_TRACKER_MAX_BODY_SIZE` (in bytes) are not parsed or stored, so very large payloads can't slow down your API. The log keeps a note with the size instead.

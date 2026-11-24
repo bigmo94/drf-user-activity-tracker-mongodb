@@ -1,4 +1,7 @@
 from datetime import timedelta
+from unittest import mock
+
+import mongomock
 
 from django.contrib.auth.models import Permission
 from django.test import override_settings
@@ -77,6 +80,13 @@ class HistoryApiTests(MongoTestCase):
         for documents in (collection.api_list(user_id=self.alice.id), collection.list(user_id=self.alice.id)):
             for document in documents:
                 self.assertFalse({"headers", "body", "response"} & set(document))
+
+    def test_unfiltered_count_does_not_count_every_log(self):
+        # pymongo's estimated_document_count reads collection metadata (mongomock fakes it with a count).
+        with mock.patch.object(mongomock.Collection, "estimated_document_count", return_value=3) as estimated:
+            self.assertEqual(utils.MyCollection().data_count(), 3)
+            self.assertEqual(utils.MyCollection().data_count(user_id=self.alice.id), 2)
+        estimated.assert_called_once()
 
     def test_logs_without_removed_fields_are_listed(self):
         self.collection.update_many({}, {"$unset": {"client_ip_address": ""}})

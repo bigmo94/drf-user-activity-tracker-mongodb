@@ -17,7 +17,7 @@ from django.core.paginator import Paginator
 from django.urls import URLPattern, URLResolver
 from django.utils import timezone
 from django.utils.functional import cached_property
-from pymongo import ASCENDING, MongoClient
+from pymongo import ASCENDING, DESCENDING, MongoClient
 
 logger = logging.getLogger('error')
 
@@ -276,7 +276,17 @@ def make_storable(document):
     return safe if is_storable(safe) else None
 
 
-RETENTION_INDEX_NAME = 'drf_activity_tracker_retention'
+CREATED_TIME_INDEX = 'drf_activity_tracker_created_time'
+# Every query of the package filters by exact values first and sorts by created_time (newest first),
+# so each index lists the exact-match field followed by created_time.
+INDEXES = (
+    # Unfiltered lists (admin page, admin-history API) and date filters. Also the retention TTL index.
+    (CREATED_TIME_INDEX, [('created_time', ASCENDING)]),
+    # User history API, admin search by user id, admin-history API filtered by user.
+    ('drf_activity_tracker_user_id', [('user_id', ASCENDING), ('created_time', DESCENDING)]),
+    # Admin page and admin-history API filtered by URL name.
+    ('drf_activity_tracker_url_name', [('url_name', ASCENDING), ('created_time', DESCENDING)]),
+)
 
 
 def get_retention_seconds():
@@ -292,19 +302,33 @@ def get_retention_seconds():
     return max(1, int(days * 24 * 60 * 60))
 
 
-def apply_retention_policy(collection, seconds):
+def ensure_indexes(collection, retention_seconds):
     """
-    Make MongoDB delete logs older than ``seconds`` (a TTL index on created_time), or stop
-    deleting them when ``seconds`` is None. Only the package's own named index is touched.
+    Create the indexes listed in INDEXES, and make the created_time index delete logs older than
+    ``retention_seconds`` (a TTL index), or keep them forever when it is None.
+
+    Only the package's own indexes (named drf_activity_tracker_*) are changed. If the collection
+    already has an index on the same fields under another name, that index is used and left alone.
     """
-    existing = collection.index_information().get(RETENTION_INDEX_NAME)
-    if existing is not None and existing.get('expireAfterSeconds') == seconds:
-        return
-    if existing is not None:
-        collection.drop_index(RETENTION_INDEX_NAME)
-    if seconds is not None:
-        collection.create_index([('created_time', ASCENDING)], name=RETENTION_INDEX_NAME,
-                                expireAfterSeconds=seconds)
+    existing = collection.index_information()
+    names_by_keys = {tuple(info['key']): name for name, info in existing.items()}
+    for name, keys in INDEXES:
+        options = {}
+        if name == CREATED_TIME_INDEX and retention_seconds is not None:
+            options['expireAfterSeconds'] = retention_seconds
+
+        current = existing.get(name)
+        if current is not None:
+            if current.get('expireAfterSeconds') == options.get('expireAfterSeconds'):
+                continue
+            collection.drop_index(name)  # retention was turned on, off or changed
+        elif tuple(keys) in names_by_keys:
+            if options:
+                logger.warning('DRF ACTIVITY TRACKER: log retention is not applied because the collection already '
+                               'has an index on created_time (%s). Drop it to let the package manage retention.',
+                               names_by_keys[tuple(keys)])
+            continue
+        collection.create_index(keys, name=name, **options)
 
 
 _mongo_client = None
@@ -349,6 +373,9 @@ class MyCollection(MongoConnection):
             filter_params.update({'status_code': {'$gte': status_code, '$lt': status_code + 100}})
         if time_delta:
             filter_params.update({'created_time': time_delta})
+        if not filter_params:
+            # Read from collection metadata instead of counting every log.
+            return self.collection.estimated_document_count()
         return self.collection.count_documents(filter_params)
 
     # Only the fields the admin list page and the history APIs show are read, so listing logs

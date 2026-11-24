@@ -8,8 +8,7 @@ from bson.errors import BSONError
 from django.conf import settings
 from pymongo.errors import BulkWriteError, ConnectionFailure, PyMongoError
 
-from drf_user_activity_tracker_mongodb.utils import (MyCollection, apply_retention_policy, get_retention_seconds,
-                                                     make_storable)
+from drf_user_activity_tracker_mongodb.utils import MyCollection, ensure_indexes, get_retention_seconds, make_storable
 
 logger = logging.getLogger('error')
 
@@ -49,7 +48,8 @@ class InsertLogIntoDatabase(Thread):
         self._wakeup = threading.Event()
         self._retry = []  # logs whose insert failed because MongoDB was unreachable
         self._dropped = 0
-        self._retention_applied = False
+        self._indexes_done = False
+        self._index_thread = None
 
     # Called from request threads. Must stay fast and must never raise or block.
     def put_log_data(self, data):
@@ -74,8 +74,7 @@ class InsertLogIntoDatabase(Thread):
             logger.error('DRF ACTIVITY TRACKER: unexpected error while saving logs (%s)', type(e).__name__)
 
     def flush(self):
-        if not self._retention_applied:
-            self._apply_retention()
+        self._start_index_maintenance()
 
         if self._dropped:
             dropped, self._dropped = self._dropped, 0
@@ -91,18 +90,30 @@ class InsertLogIntoDatabase(Thread):
         if batch:
             self._insert(batch)
 
-    def _apply_retention(self):
+    def _start_index_maintenance(self):
+        # Building an index on a large existing collection can take minutes, so it runs in its own
+        # thread and saving logs is never held up by it.
+        if self._indexes_done or (self._index_thread is not None and self._index_thread.is_alive()):
+            return
+        self._index_thread = Thread(target=self._ensure_indexes, name='drf_activity_tracker_indexes', daemon=True)
+        self._index_thread.start()
+
+    def _ensure_indexes(self):
         seconds = get_retention_seconds()
         if seconds is False:
             logger.warning('DRF ACTIVITY TRACKER: DRF_ACTIVITY_TRACKER_RETENTION_DAYS must be a positive number; '
                            'logs are not being deleted.')
-            self._retention_applied = True
-            return
+            seconds = None
         try:
-            apply_retention_policy(MyCollection().collection, seconds)
-            self._retention_applied = True
-        except Exception as e:  # noqa: BLE001  (retried on the next flush)
-            logger.error('DRF ACTIVITY TRACKER: could not apply the log retention policy (%s)', type(e).__name__)
+            ensure_indexes(MyCollection().collection, seconds)
+        except ConnectionFailure:
+            return  # MongoDB is unreachable; tried again on the next flush
+        except Exception as e:  # noqa: BLE001
+            # E.g. the MongoDB user lacks the createIndex privilege. Reported once, not every flush.
+            logger.error('DRF ACTIVITY TRACKER: could not create the indexes for the logs collection (%s). Queries '
+                         'stay slow until they exist; see "Indexes" in the README to create them by hand.',
+                         type(e).__name__)
+        self._indexes_done = True
 
     def _insert(self, batch):
         # A fixed _id makes a retry safe: documents that did reach MongoDB are rejected as duplicates.

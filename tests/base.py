@@ -34,6 +34,10 @@ class MongoTestCase(TestCase):
         # Drop the per-process client cached by an earlier test.
         utils._mongo_client = None
         self.addCleanup(setattr, utils, "_mongo_client", None)
+        # The shared logger thread would start index builds that outlive the test (see tests/test_logger_thread.py).
+        indexes_patcher = mock.patch.object(LOGGER_THREAD, "_indexes_done", True)
+        indexes_patcher.start()
+        self.addCleanup(indexes_patcher.stop)
 
         self.collection = self.mongo_client[settings.DRF_ACTIVITY_TRACKER_MONGO_DB_NAME][
             settings.DRF_ACTIVITY_TRACKER_MONGO_DB_COLLECTION_NAME]
