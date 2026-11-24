@@ -156,7 +156,9 @@ Specify the queue size.
 DRF_ACTIVITY_TRACKER_QUEUE_MAX_SIZE = 50  # Default to 50 if not specified.
 ```
 
-* If MongoDB is unreachable, logs are kept in memory and retried. To protect memory, at most `max(20 * DRF_ACTIVITY_TRACKER_QUEUE_MAX_SIZE, 1000)` logs are kept; after that new logs are dropped and a warning is logged.
+* Every worker process saves its own logs, so it works with servers that load the app before forking workers (`gunicorn --preload`, uWSGI) as well as with ASGI servers.
+* Logs still waiting when a worker stops (a deploy, `--max-requests` restarts, SIGTERM) are saved before it exits, taking at most a few seconds.
+* If MongoDB is unreachable or too slow, logs are kept in memory and retried. To protect memory, at most `max(20 * DRF_ACTIVITY_TRACKER_QUEUE_MAX_SIZE, 1000)` logs are kept; after that new logs are dropped and a warning is logged.
 * A log MongoDB can't store as-is (for example a request body with a NUL byte in a key, or a document over 16 MB) is saved with its body, response and headers converted to text, so it never causes other logs to be lost.
 
 ### Interval

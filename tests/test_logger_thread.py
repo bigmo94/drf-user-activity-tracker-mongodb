@@ -1,10 +1,12 @@
 """The background thread must save every log it can, never block requests and never stop running."""
 import threading
+import time
 from unittest import mock
 
 import bson
 from django.test import override_settings
-from pymongo.errors import BulkWriteError, DocumentTooLarge, OperationFailure, ServerSelectionTimeoutError
+from pymongo.errors import (BulkWriteError, DocumentTooLarge, ExecutionTimeout, OperationFailure,
+                            ServerSelectionTimeoutError)
 
 from drf_user_activity_tracker_mongodb.insert_log_into_database import InsertLogIntoDatabase
 from drf_user_activity_tracker_mongodb.utils import MyCollection
@@ -19,6 +21,13 @@ def pymongo_like_save(self, documents):
         if len(bson.encode(document)) > 16 * 1024 * 1024:
             raise DocumentTooLarge("too large")
     return real_save(self, documents)
+
+
+def writer():
+    """A writer whose saving thread never starts, so each test decides when logs are flushed."""
+    instance = InsertLogIntoDatabase()
+    instance._worker = "not started in tests"
+    return instance
 
 
 def log(**fields):
@@ -36,7 +45,7 @@ class LoggerThreadTests(MongoTestCase):
             self.addCleanup(patcher.stop)
 
     def test_put_never_blocks_and_drops_logs_when_full(self):
-        thread = InsertLogIntoDatabase()
+        thread = writer()
         for i in range(thread.capacity + 5):
             thread.put_log_data(log(i=i))
 
@@ -48,15 +57,16 @@ class LoggerThreadTests(MongoTestCase):
 
     @override_settings(DRF_ACTIVITY_TRACKER_QUEUE_MAX_SIZE=3)
     def test_full_batch_wakes_the_thread(self):
-        thread = InsertLogIntoDatabase()
+        thread = writer()
         thread.put_log_data(log())
         thread.put_log_data(log())
         self.assertFalse(thread._wakeup.is_set())
         thread.put_log_data(log())
         self.assertTrue(thread._wakeup.is_set())
+        thread.flush()
 
     def test_unencodable_log_does_not_lose_the_others(self):
-        thread = InsertLogIntoDatabase()
+        thread = writer()
         thread.put_log_data(log(n=1))
         thread.put_log_data(log(n=2, body={"a\x00b": 1}))   # NUL byte in a key
         thread.put_log_data(log(n=3, body={"big": 2 ** 70}))  # integer over 8 bytes
@@ -73,7 +83,7 @@ class LoggerThreadTests(MongoTestCase):
         self.assertLess(len(stored[4]["response"]), 2 * 1024 * 1024)
 
     def test_unreachable_mongodb_is_retried_without_duplicates(self):
-        thread = InsertLogIntoDatabase()
+        thread = writer()
         thread.put_log_data(log(n=1))
         thread.put_log_data(log(n=2))
 
@@ -89,11 +99,11 @@ class LoggerThreadTests(MongoTestCase):
         # Logs that reached MongoDB before the connection dropped are not stored twice.
         documents = list(self.collection.find())
         with self.assertNoLogs("error", "ERROR"):
-            thread._insert([dict(doc) for doc in documents])
+            thread._insert([dict(doc) for doc in documents], 30)
         self.assertEqual(self.collection.count_documents({}), 3)
 
     def test_error_messages_never_contain_log_data(self):
-        thread = InsertLogIntoDatabase()
+        thread = writer()
         thread.put_log_data(log(headers={"AUTHORIZATION": "Bearer SECRET"}))
         error = BulkWriteError({"writeErrors": [{"index": 0, "code": 121, "errmsg": "validation failed",
                                                  "op": {"headers": {"AUTHORIZATION": "Bearer SECRET"}}}]})
@@ -105,16 +115,68 @@ class LoggerThreadTests(MongoTestCase):
         self.assertNotIn("SECRET", "\n".join(logs.output))
 
     def test_errors_never_stop_the_thread(self):
-        thread = InsertLogIntoDatabase()
+        thread = writer()
         with mock.patch.object(thread, "flush", side_effect=RuntimeError("bug")), \
                 self.assertLogs("error", "ERROR") as logs:
             thread.run_once()
         self.assertIn("RuntimeError", logs.output[0])
 
+    def test_each_process_starts_its_own_saving_thread(self):
+        thread = InsertLogIntoDatabase()
+        self.assertIsNone(thread._worker)
+        thread.put_log_data(log())  # the first log in a process starts its saving thread
+        first = thread._worker
+        self.assertTrue(first.is_alive())
+
+        thread._reset()  # what a worker forked from this process starts with (gunicorn --preload, uWSGI)
+        self.assertIsNone(thread._worker)
+        self.assertTrue(thread._queue.empty())
+        thread.put_log_data(log())
+        self.assertIsNot(thread._worker, first)
+        self.assertTrue(thread._worker.is_alive())
+        thread.flush()
+
+    def test_remaining_logs_are_saved_when_the_process_exits(self):
+        thread = writer()
+        thread.put_log_data(log(n=1))
+        thread.put_log_data(log(n=2))
+        thread._flush_at_exit()
+        self.assertEqual(sorted(doc["n"] for doc in self.collection.find()), [1, 2])
+
+    def test_exit_with_mongodb_down_reports_lost_logs(self):
+        thread = writer()
+        thread.put_log_data(log())
+        with mock.patch.object(MyCollection, "save", side_effect=ServerSelectionTimeoutError("down")), \
+                self.assertLogs("error", "ERROR") as logs:
+            thread._flush_at_exit()
+        self.assertIn("1 log(s) were not saved before the process exited", logs.output[0])
+
+    def test_exit_does_not_wait_for_a_stuck_write(self):
+        thread = writer()
+        thread.put_log_data(log())
+        thread._flush_lock.acquire()  # the saving thread is stuck in a write
+        self.addCleanup(thread._take_batch)
+        self.addCleanup(thread._flush_lock.release)
+        started = time.monotonic()
+        with mock.patch("drf_user_activity_tracker_mongodb.insert_log_into_database.EXIT_TIMEOUT", 0.1), \
+                self.assertLogs("error", "ERROR"):
+            thread._flush_at_exit()
+        self.assertLess(time.monotonic() - started, 2)
+
+    def test_too_slow_write_is_retried(self):
+        thread = writer()
+        thread.put_log_data(log(n=1))
+        slow = ExecutionTimeout("operation exceeded time limit", code=50)
+        with mock.patch.object(MyCollection, "save", side_effect=slow), self.assertLogs("error", "WARNING"):
+            thread.flush()
+        self.assertEqual(self.collection.count_documents({}), 0)
+        thread.flush()
+        self.assertEqual(self.collection.count_documents({}), 1)
+
     @override_settings(DRF_ACTIVITY_TRACKER_QUEUE_MAX_SIZE=0, DRF_ACTIVITY_TRACKER_INTERVAL="10")
     def test_invalid_settings_fall_back_to_defaults(self):
         with self.assertLogs("error", "WARNING") as logs:
-            thread = InsertLogIntoDatabase()
+            thread = writer()
         self.assertEqual(thread.DRF_ACTIVITY_TRACKER_QUEUE_MAX_SIZE, 50)
         self.assertEqual(thread.DRF_ACTIVITY_TRACKER_INTERVAL, 10)
         self.assertEqual(len(logs.output), 2)
@@ -124,7 +186,7 @@ class IndexTests(MongoTestCase):
 
     def maintain_indexes(self, **settings_overrides):
         """Run a flush and wait for the index thread it starts (index builds don't block flushes)."""
-        thread = InsertLogIntoDatabase()
+        thread = writer()
         with override_settings(**settings_overrides):
             thread.flush()
             if thread._index_thread is not None:
@@ -157,7 +219,7 @@ class IndexTests(MongoTestCase):
             building.set()
             finished.wait(10)
 
-        thread = InsertLogIntoDatabase()
+        thread = writer()
         thread.put_log_data(log())
         with mock.patch("drf_user_activity_tracker_mongodb.insert_log_into_database.ensure_indexes",
                         side_effect=slow_ensure_indexes):
