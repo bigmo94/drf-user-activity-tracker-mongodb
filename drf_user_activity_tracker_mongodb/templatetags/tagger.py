@@ -14,10 +14,11 @@ def under_score_tag(obj, attribute):
 
 
 @register.simple_tag
-def clean_url_encode(data, remove):
+def clean_url_encode(data, *remove):
+    """URL-encode the query params in ``data`` without the given keys."""
     attrs = data.copy()
-    if remove in data:
-        attrs.pop(remove)
+    for key in remove:
+        attrs.pop(key, None)
     return urlencode(attrs)
 
 

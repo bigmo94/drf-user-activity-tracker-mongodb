@@ -1,7 +1,7 @@
 # DRF User Activity Tracker Mongodb
 ## _Log All User Activities_
 
-![version](https://img.shields.io/badge/version-1.4.7-blue.svg)
+![version](https://img.shields.io/badge/version-1.5.0-blue.svg)
 [![Open Source](https://badges.frapsoft.com/os/v1/open-source.svg?v=103)](https://opensource.org/)
 <a href="https://github.com/bigmo94/drf-user-activity-tracker-mongodb"><img src="https://img.shields.io/badge/GitHub-100000?style=for-the-badge&logo=github&logoColor=white" alt="GitHub"/></a>
 
@@ -29,14 +29,23 @@ Note: It logs just API information for registered user. (Anonymous User Activiti
 
 You can log API information into the database or listen to the logger signals for different use-cases, or you can do both.
 
-* The logger usage a separate thread to run, so it won't affect your API response time.
+* Logs are saved to MongoDB by a background thread, so logging doesn't slow down your API responses.
+* Logging never breaks your project: if anything goes wrong while building or saving a log, the error is written to the `error` logger (without the log's content) and the response is returned unchanged.
 
 ## Requirements
-* Django
-* Django Rest Framework
-* Simple JWT
-* Pymongo
-* pygeoip
+* Python 3.11 - 3.14
+* Django 5.2, 6.0 or 6.1
+* Django Rest Framework 3.18.2+
+* Simple JWT 5.5.1+
+* PyMongo 4.18.3+ (MongoDB server 4.4 or newer)
+* maxminddb 2.5+ (reads the bundled GeoLite2 country database)
+
+Everything except Python is installed automatically with the package.
+
+> [!NOTE]
+> Django 2 is no longer supported. Version 1.5.0 requires Django 5.2 or newer, Python 3.11 or newer and MongoDB 4.4 or newer.
+> If your project still runs Django 2, 3, 4, 5.0 or 5.1, Python 3.8 - 3.10 or an older MongoDB server, stay on version 1.4.7:
+> `pip install "drf-user-activity-tracker-mongodb<1.5"`
 
 ## Installation
 
@@ -76,15 +85,16 @@ MIDDLEWARE = [
 
 #### * Add these lines in Django settings file.
 Note: `The user_id must be in the access token's payload. and 'access' key must be in login response data.`
+Tokens are validated with your Simple JWT settings (`SIMPLE_JWT` signing key, algorithm, audience, ...). Refresh tokens and invalid or expired tokens are not used to identify the user.
 ## Store logs into the database
 Log every request into the database.
 ```python
 DRF_ACTIVITY_TRACKER_DATABASE = True  # Default to False
 ```
 
-* Logs will be available in Django Admin Panel.
+* Logs will be available in Django Admin Panel for staff users who have the `Can view activity log` permission (superusers always have it).
 
-* The search bar will search in Request Body, Response, Headers and API URL.
+* The search bar searches by user ID.
 
 
 Note: You don't need to migrate if you don't want use history api'.
@@ -111,7 +121,7 @@ Example code to listen to the API Logger Signal.
 """
 Import ACTIVITY_TRACKER_SIGNAL
 """
-from drf_user_activity_tracker import ACTIVITY_TRACKER_SIGNAL
+from drf_user_activity_tracker_mongodb import ACTIVITY_TRACKER_SIGNAL
 
 
 """
@@ -139,12 +149,15 @@ ACTIVITY_TRACKER_SIGNAL.listen -= listener_one
 
 ### Queue
 
-DRF ACTIVITY TRACKER usage queue to hold the logs before inserting into the database. Once queue is full, it bulk inserts into the database.
+DRF ACTIVITY TRACKER holds logs in an in-memory queue and a background thread inserts them into the database: as soon as `DRF_ACTIVITY_TRACKER_QUEUE_MAX_SIZE` logs are waiting, or when the interval below ends. Requests never wait for MongoDB.
 
 Specify the queue size.
 ```python
 DRF_ACTIVITY_TRACKER_QUEUE_MAX_SIZE = 50  # Default to 50 if not specified.
 ```
+
+* If MongoDB is unreachable, logs are kept in memory and retried. To protect memory, at most `max(20 * DRF_ACTIVITY_TRACKER_QUEUE_MAX_SIZE, 1000)` logs are kept; after that new logs are dropped and a warning is logged.
+* A log MongoDB can't store as-is (for example a request body with a NUL byte in a key, or a document over 16 MB) is saved with its body, response and headers converted to text, so it never causes other logs to be lost.
 
 ### Interval
 
@@ -153,6 +166,20 @@ DRF ACTIVITY TRACKER also waits for a period of time. If queue is not full and t
 Specify an interval (In Seconds).
 ```python
 DRF_ACTIVITY_TRACKER_INTERVAL = 10  # In Seconds, Default to 10 seconds if not specified.
+```
+
+### Delete old logs (optional)
+By default logs are kept forever. Set `DRF_ACTIVITY_TRACKER_RETENTION_DAYS` to have MongoDB delete logs older than that many days.
+```python
+DRF_ACTIVITY_TRACKER_RETENTION_DAYS = 90  # Default to None (keep logs forever).
+```
+It works with a MongoDB TTL index on `created_time` named `drf_activity_tracker_retention`, created by the background thread. Changing the value updates the index and removing the setting removes it; your other indexes are not touched.
+Note: When you enable it, existing logs older than the retention period are deleted too. MongoDB removes expired logs in the background, about once a minute.
+
+### Maximum body size
+Request bodies and responses larger than `DRF_ACTIVITY_TRACKER_MAX_BODY_SIZE` (in bytes) are not parsed or stored, so very large payloads can't slow down your API. The log keeps a note with the size instead.
+```python
+DRF_ACTIVITY_TRACKER_MAX_BODY_SIZE = 2621440  # Default to 2.5 MB. None: no limit.
 ```
 Note: The API call time (created_time) is a timezone aware datetime object. It is actual time of API call irrespective of interval value or queue size.
 ### Skip namespace
@@ -183,13 +210,19 @@ DRF_ACTIVITY_TRACKER_REMOVE_DATA_KEYS = ['country']
 
 
 ### Hide Sensitive Data From Logs
-You may wish to hide sensitive information from being exposed in the logs. 
-You do this by setting `DRF_ACTIVITY_TRACKER_EXCLUDE_KEYS` in settings.py to a list of your desired sensitive keys. 
-The default is
+Sensitive values are replaced with `***FILTERED***` before a log is stored or sent to signal listeners. Keys are matched in the request body, the response and the request headers, at any depth (including inside lists), ignoring upper/lower case, `_` and `-`.
+
+By default a key is masked when it:
+* contains `password`, `passwd`, `secret`, `token`, `apikey`, `accesskey`, `privatekey`, `authorization`, `cookie`, `csrf`, `credential`, `cardnumber` or `creditcard` (so `new_password`, `X-Api-Key` and `client_secret` are masked), or
+* is exactly `access`, `refresh`, `auth`, `pin`, `pincode`, `cvv`, `cvv2`, `cvc`, `otp`, `otpcode`, `ssn`, `sessionid` or `sessionkey`.
+
+Headers keep their names so you can still see which credentials were sent: `Authorization: Bearer ***FILTERED***`, `Cookie: sessionid=***FILTERED***; csrftoken=***FILTERED***`.
+
+Add your own keys with `DRF_ACTIVITY_TRACKER_EXCLUDE_KEYS`; they are matched the same way (case-insensitive, ignoring `_` and `-`).
 ```python
-DRF_ACTIVITY_TRACKER_EXCLUDE_KEYS = ['password', 'token', 'access', 'refresh']
-# Sensitive data will be replaced with "***FILTERED***".
+DRF_ACTIVITY_TRACKER_EXCLUDE_KEYS = ['national_id', 'iban']
 ```
+Note: Query strings are logged as-is (in `api`). Don't send secrets in query parameters.
 
 ### Want to log only selected request methods? (Optional)
 You can log only selected methods by specifying `DRF_ACTIVITY_TRACKER_METHODS` in settings.py.
@@ -213,17 +246,12 @@ token_payload = {
 DRF_ACTIVITY_TRACKER_TOKEN_PAYLOAD_KEYS = ['company_id', 'protect_key']
 ```
 
-### Want to see the API information in local timezone? (Optional)
-You can also change the timezone by specifying `DRF_ACTIVITY_TRACKER_TIMEDELTA` in settings.py.
-It won't change the Database timezone. It will still remain UTC or the timezone you have defined.
-```python
-DRF_ACTIVITY_TRACKER_TIMEDELTA = 330 # UTC + 330 Minutes = IST (5:Hours, 30:Minutes ahead from UTC) 
-# Specify in minutes.
-```
-```python
-# Yoc can specify negative values for the countries behind the UTC timezone.
-DRF_ACTIVITY_TRACKER_TIMEDELTA = -30  # Example
-```
+### Client IP address
+The client's real IP address (and its country) is detected automatically; there is nothing to configure.
+* If the request comes straight from a public address, that address is logged. `X-Forwarded-For` and `X-Real-IP` are ignored because clients can send any value in them.
+* If the request comes through a reverse proxy or load balancer in your network (Nginx, AWS ALB, Kubernetes ingress, Docker, ...), the right-most public address in `X-Forwarded-For` is logged. Your proxy adds the real client address there, so values a client forges are skipped.
+
+Note: Behind a CDN (for example Cloudflare), the CDN's address is logged instead of the client's, because the CDN is the last public address your servers see.
 
 ### API with or without Host
 You can specify an endpoint of API should have absolute URI or not by setting this variable in DRF settings.py file.
@@ -248,7 +276,7 @@ DRF_ACTIVITY_TRACKER_PATH_TYPE possible values are:
     
 3. RAW_URI
 
-    Function used ```request.get_raw_uri()```
+    Same as Django's old ```request.get_raw_uri()``` (removed in Django 4.0); this package ships its own implementation.
     
     Output: ```http://127.0.0.1:8000/api/v1/?page=123```
     
@@ -262,7 +290,7 @@ Add in your_project_root/project_name/urls.py
 ```
 urlpatterns = [
     path('service_admin_zone/', admin.site.urls),
-    path('activity-logs/', include('drf_user_activity_tracker.urls')),
+    path('activity-logs/', include('drf_user_activity_tracker_mongodb.urls')),
 ]
 ```
 ##### Access to this API by following URL:
@@ -300,10 +328,15 @@ DRF_ACTIVITY_TRACKER_EVENT_NAME = {
         'user_register': 'Registeration',
         'orders-redeem': 'Redeem Card',
 }
-DRF_ACTIVITI_API_LIMIT = 100  #for count of api results, default is 100.
+DRF_ACTIVITI_API_LIMIT = 100  # max number of results the history APIs return, default is 1500.
 ```
 #### Prevent user to see some activities in history endpoint
 By default all activities are shown in user history endpoint. you can add specific url name that you don't want to show to the user in `DRF_ACTIVITI_API_UNNECESSARY_URL_NAME` attribute in settings.py and then the user can not be able to see them. 
 Note: This attribute must be a list.
 
-
+## Running the tests
+The tests use [mongomock](https://github.com/mongomock/mongomock), so no MongoDB server is needed.
+```shell script
+pip install -e ".[test]"
+python runtests.py
+```

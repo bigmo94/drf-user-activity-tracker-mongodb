@@ -31,26 +31,22 @@
 {% endblock %}
 
 {% block content %}
-{% if perms.activity_tracker.view_activity_log %}
     <div id="content-main">
         <div class="module filtered" id="changelist">
             <div class="changelist-form-container">
                 <div id="toolbar">
                     <form id="changelist-search" method="get">
                         <div><!-- DIV needed for valid HTML -->
-                            <label for="searchbar"><img src="/static/admin/img/search.svg" alt="Search"></label>
+                            <label for="searchbar"><img src="{% static 'admin/img/search.svg' %}" alt="Search"></label>
                             <input type="text" size="40" name="q" id="searchbar" autofocus="">
                             {% if request.GET.url_name %}
                                 <input type="hidden" name="url_name" value="{{ request.GET.url_name }}">
                             {% endif %}
                             {% if request.GET.status %}
-                                <input type="hidden" name="url_name" value="{{ request.GET.status }}">
+                                <input type="hidden" name="status" value="{{ request.GET.status }}">
                             {% endif %}
                             {% if request.GET.created_time %}
-                                <input type="hidden" name="url_name" value="{{ request.GET.created_time }}">
-                            {% endif %}
-                            {% if request.GET.page %}
-                                <input type="hidden" name="url_name" value="{{ request.GET.page }}">
+                                <input type="hidden" name="created_time" value="{{ request.GET.created_time }}">
                             {% endif %}
 
                             <input type="submit" value="Search">
@@ -138,18 +134,18 @@
                 <ul>
 
                     <li {% if not request.GET.status %} class="selected" {% endif %}>
-                        <a href="?{% clean_url_encode request.GET 'status' %}">All</a></li>
+                        <a href="?{% clean_url_encode request.GET 'status' 'page' %}">All</a></li>
                     <li {% if request.GET.status == "200" %} class="selected" {% endif %}>
-                        <a href="?{% clean_url_encode request.GET 'status' %}&status=200">200</a>
+                        <a href="?{% clean_url_encode request.GET 'status' 'page' %}&status=200">200</a>
                     </li>
                     <li {% if request.GET.status == '300' %} class="selected" {% endif %}>
-                        <a href="?{% clean_url_encode request.GET 'status' %}&status=300">300</a>
+                        <a href="?{% clean_url_encode request.GET 'status' 'page' %}&status=300">300</a>
                     </li>
                     <li {% if request.GET.status == '400' %} class="selected" {% endif %}>
-                        <a href="?{% clean_url_encode request.GET 'status' %}&status=400">400</a>
+                        <a href="?{% clean_url_encode request.GET 'status' 'page' %}&status=400">400</a>
                     </li>
                     <li {% if request.GET.status == '500' %} class="selected" {% endif %}>
-                        <a href="?{% clean_url_encode request.GET 'status' %}&status=500">500</a>
+                        <a href="?{% clean_url_encode request.GET 'status' 'page' %}&status=500">500</a>
                     </li>
 
                 </ul>
@@ -157,7 +153,7 @@
                 <ul>
                     <label for="urls"></label>
                     <select name="url_names" id="urls"
-                            onchange="send_filter(this, 'url_name', '{% clean_url_encode request.GET 'url_name' %}')">
+                            onchange="send_filter(this, 'url_name', '{% clean_url_encode request.GET 'url_name' 'page' %}')">
                         <option {% if not request.GET.url_name %}selected{% endif %} value="">All</option>
                         {% for url in url_names %}
                             <option {% if request.GET.url_name == url %}selected{% endif %}
@@ -170,26 +166,25 @@
                 <ul>
 
                     <li {% if not request.GET.created_time %} class="selected" {% endif %}>
-                        <a href="?{% clean_url_encode request.GET 'created_time' %}" title="Any date">Any date</a></li>
+                        <a href="?{% clean_url_encode request.GET 'created_time' 'page' %}" title="Any date">Any date</a></li>
 
                     <li {% if request.GET.created_time == 'today' %} class="selected" {% endif %}>
-                        <a href="?{% clean_url_encode request.GET 'created_time' %}&created_time=today" title="Today">Today</a>
+                        <a href="?{% clean_url_encode request.GET 'created_time' 'page' %}&created_time=today" title="Today">Today</a>
                     </li>
 
                     <li {% if request.GET.created_time == 'past_7_days' %} class="selected" {% endif %}>
-                        <a href="?{% clean_url_encode request.GET 'created_time' %}&created_time=past_7_days"
+                        <a href="?{% clean_url_encode request.GET 'created_time' 'page' %}&created_time=past_7_days"
                            title="Past 7 days">Past 7 days</a></li>
 
                     <li {% if request.GET.created_time == 'this_month' %} class="selected" {% endif %}>
-                        <a href="?{% clean_url_encode request.GET 'created_time' %}&created_time=this_month"
+                        <a href="?{% clean_url_encode request.GET 'created_time' 'page' %}&created_time=this_month"
                            title="This month">This month</a></li>
 
                     <li {% if request.GET.created_time == 'this_year' %} class="selected" {% endif %}>
-                        <a href="?{% clean_url_encode request.GET 'created_time' %}&created_time=this_year"
+                        <a href="?{% clean_url_encode request.GET 'created_time' 'page' %}&created_time=this_year"
                            title="This year">This year</a></li>
                 </ul>
             </div>
         </div>
     </div>
-{% endif %}
 {% endblock %}

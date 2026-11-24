@@ -39,8 +39,9 @@ class QueryParamsValidatorSerializer(serializers.Serializer):
 class ActivityLogSerializer(serializers.Serializer):
     _id = serializers.CharField()
     event_name = serializers.SerializerMethodField(read_only=True)
-    created_time = serializers.DateTimeField()
-    client_ip_address = serializers.CharField()
+    # allow_null: these fields are missing from logs when listed in DRF_ACTIVITY_TRACKER_REMOVE_DATA_KEYS.
+    created_time = serializers.DateTimeField(allow_null=True)
+    client_ip_address = serializers.CharField(allow_null=True)
     url_name = serializers.CharField(max_length=255, write_only=True)
 
     class Meta:
@@ -57,7 +58,7 @@ class ActivityLogSerializer(serializers.Serializer):
 
 
 class ActivityLogAdminSerializer(ActivityLogSerializer):
-    user_id = serializers.IntegerField()
+    user_id = serializers.IntegerField(allow_null=True)
 
     class Meta:
         fields = ['_id', 'user_id', 'event_name', 'client_ip_address', 'created_time']

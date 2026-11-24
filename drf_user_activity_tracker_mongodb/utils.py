@@ -1,19 +1,57 @@
 import collections.abc
-import re
+import ipaddress
+import json
+import logging
+import os
+import pathlib
+import threading
+from datetime import timedelta
+from functools import lru_cache
 from math import ceil
 
+import bson
+import maxminddb
 from bson import ObjectId
 from django.conf import settings
 from django.core.paginator import Paginator
 from django.urls import URLPattern, URLResolver
 from django.utils import timezone
 from django.utils.functional import cached_property
-from pymongo import MongoClient
+from pymongo import ASCENDING, MongoClient
 
-SENSITIVE_KEYS = ['password', 'access', 'refresh']
-if hasattr(settings, 'DRF_ACTIVITY_TRACKER_EXCLUDE_KEYS'):
-    if isinstance(settings.DRF_ACTIVITY_TRACKER_EXCLUDE_KEYS, (list, tuple)):
-        SENSITIVE_KEYS.extend(settings.DRF_ACTIVITY_TRACKER_EXCLUDE_KEYS)
+logger = logging.getLogger('error')
+
+MASK = '***FILTERED***'
+
+# Keys are compared case-insensitively and without "_" / "-", so "new_password", "NewPassword"
+# and "X-Api-Key" are all caught. A key is masked if it contains one of these words...
+SENSITIVE_KEY_PARTS = (
+    'password', 'passwd', 'secret', 'token', 'apikey', 'accesskey', 'privatekey', 'authorization',
+    'cookie', 'csrf', 'credential', 'cardnumber', 'creditcard',
+)
+# ...or is exactly one of these (they are too short to match as part of a longer key).
+SENSITIVE_KEY_NAMES = {
+    'access', 'refresh', 'auth', 'pin', 'pincode', 'cvv', 'cvv2', 'cvc', 'otp', 'otpcode', 'ssn',
+    'sessionid', 'sessionkey',
+}
+
+
+def _normalize_key(key):
+    return key.lower().replace('_', '').replace('-', '')
+
+
+def _extra_sensitive_keys():
+    keys = getattr(settings, 'DRF_ACTIVITY_TRACKER_EXCLUDE_KEYS', None)
+    if not isinstance(keys, (list, tuple)):
+        return frozenset()
+    return frozenset(_normalize_key(key) for key in keys if isinstance(key, str))
+
+
+EXTRA_SENSITIVE_KEYS = _extra_sensitive_keys()
+
+# Deeper structures are cut off: they are rare, slow to walk and can't always be stored in MongoDB.
+MAX_NESTING_DEPTH = 64
+TOO_DEEP = '** Too deeply nested to log **'
 
 
 def get_headers(request=None):
@@ -21,21 +59,95 @@ def get_headers(request=None):
         Function:       get_headers(self, request)
         Description:    To get all the headers from request
     """
-    regex = re.compile('^HTTP_')
-    return dict((regex.sub('', header), value) for (header, value)
-                in request.META.items() if header.startswith('HTTP_'))
+    return {header[5:]: value for header, value in request.META.items() if header.startswith('HTTP_')}
+
+
+def _parse_ip(value):
+    """IP address from a header value such as '1.2.3.4', '1.2.3.4:5678' or '[2001:db8::1]:443', or None."""
+    value = (value or '').strip().strip('"')
+    if value.startswith('['):
+        value = value[1:].split(']', 1)[0]
+    elif value.count(':') == 1:  # IPv4 with a port
+        value = value.split(':', 1)[0]
+    try:
+        ip = ipaddress.ip_address(value)
+    except ValueError:
+        return None
+    if ip.version == 6 and ip.ipv4_mapped:
+        ip = ip.ipv4_mapped
+    return ip
 
 
 def get_client_ip(request):
-    try:
-        x_forwarded_for = request.META.get('HTTP_X_FORWARDED_FOR')
-        if x_forwarded_for:
-            ip = x_forwarded_for.split(',')[0]
-        else:
-            ip = request.META.get('REMOTE_ADDR')
-        return ip
-    except:
+    """
+    Return the client's real IP address. Needs no configuration.
+
+    * The connection came from a public address: that is the client. X-Forwarded-For and
+      X-Real-IP are ignored, because anyone can send them.
+    * The connection came from a private address (a reverse proxy or load balancer in your
+      network, e.g. Nginx, AWS ALB, Kubernetes ingress): every proxy appends the address it
+      received the request from to X-Forwarded-For, so the right-most public address in it is
+      the client. Values a client forged are further left and are skipped.
+    """
+    remote_addr = request.META.get('REMOTE_ADDR') or ''
+    remote_ip = _parse_ip(remote_addr)
+    if remote_ip is not None and remote_ip.is_global:
+        return str(remote_ip)
+
+    hops = [_parse_ip(hop) for hop in request.META.get('HTTP_X_FORWARDED_FOR', '').split(',')]
+    hops = [hop for hop in hops if hop is not None]
+    for hop in reversed(hops):
+        if hop.is_global:
+            return str(hop)
+    if hops:
+        # Only private addresses: a request from inside your network. The left-most one is the client.
+        return str(hops[0])
+
+    # Some proxies are set up to send only X-Real-IP.
+    real_ip = _parse_ip(request.META.get('HTTP_X_REAL_IP'))
+    if real_ip is not None:
+        return str(real_ip)
+    return str(remote_ip) if remote_ip is not None else remote_addr
+
+
+_geoip_reader = None
+_geoip_reader_failed = False
+_geoip_lock = threading.Lock()
+GEOIP_DATABASE = pathlib.Path(__file__).parent / 'geo_databases' / 'GeoLite2-Country.mmdb'
+
+
+def get_country_name(ip):
+    """Country name (English) for ``ip`` from the bundled GeoLite2 database, or '' if unknown."""
+    global _geoip_reader, _geoip_reader_failed
+    if not ip or _geoip_reader_failed:
         return ''
+    if _geoip_reader is None:
+        with _geoip_lock:
+            if _geoip_reader is None and not _geoip_reader_failed:
+                try:
+                    # Opened once and shared: the memory-mapped reader is safe to use from many threads.
+                    _geoip_reader = maxminddb.open_database(str(GEOIP_DATABASE))
+                except Exception as e:  # noqa: BLE001
+                    _geoip_reader_failed = True
+                    logger.error('DRF ACTIVITY TRACKER: could not open the GeoIP database (%s)', type(e).__name__)
+                    return ''
+    try:
+        record = _geoip_reader.get(ip) or {}
+        return record.get('country', {}).get('names', {}).get('en', '')
+    except Exception:  # noqa: BLE001  (invalid IP, corrupt record)
+        return ''
+
+
+def get_raw_uri(request):
+    """
+    Replacement for ``HttpRequest.get_raw_uri()``, which was removed in Django 4.0.
+    Like the original, it skips ALLOWED_HOSTS validation, so it may return an insecure URI.
+    """
+    return '{scheme}://{host}{path}'.format(
+        scheme=request.scheme,
+        host=request._get_raw_host(),
+        path=request.get_full_path(),
+    )
 
 
 def is_activity_tracker_enabled():
@@ -56,32 +168,170 @@ def database_log_enabled():
     return drf_activity_tracker_database
 
 
-def mask_sensitive_data(data):
+@lru_cache(maxsize=4096)
+def is_sensitive_key(key):
+    if not isinstance(key, str):
+        return False
+    normalized = _normalize_key(key)
+    return (normalized in SENSITIVE_KEY_NAMES
+            or normalized in EXTRA_SENSITIVE_KEYS
+            or any(part in normalized for part in SENSITIVE_KEY_PARTS))
+
+
+def mask_sensitive_data(data, _depth=0):
     """
-    Hides sensitive keys specified in sensitive_keys settings.
-    Loops recursively over nested dictionaries.
+    Return a copy of ``data`` with the values of sensitive keys replaced by ``MASK``.
+    Walks nested dicts and lists (including a list at the top level).
     """
-
-    if not isinstance(data, dict):
-        return data
-
-    for key, value in data.items():
-        if key in SENSITIVE_KEYS:
-            data[key] = "***FILTERED***"
-            value = data[key]
-
-        if isinstance(value, dict):
-            data[key] = mask_sensitive_data(data[key])
-
-        if isinstance(value, list):
-            data[key] = [mask_sensitive_data(item) for item in data[key]]
-
+    if isinstance(data, dict):
+        if _depth >= MAX_NESTING_DEPTH:
+            return TOO_DEEP
+        return {key: MASK if is_sensitive_key(key) else mask_sensitive_data(value, _depth + 1)
+                for key, value in data.items()}
+    if isinstance(data, list):
+        if _depth >= MAX_NESTING_DEPTH:
+            return TOO_DEEP
+        return [mask_sensitive_data(item, _depth + 1) for item in data]
     return data
+
+
+def _mask_credentials(value):
+    """'Bearer abc' -> 'Bearer ***FILTERED***' (the scheme stays readable)."""
+    scheme, _, credentials = value.strip().partition(' ')
+    return f'{scheme} {MASK}' if credentials else MASK
+
+
+def _mask_cookies(value):
+    """'a=1; sessionid=2' -> 'a=***FILTERED***; sessionid=***FILTERED***' (cookie names stay readable)."""
+    masked = []
+    for cookie in value.split(';'):
+        name, has_value, _ = cookie.strip().partition('=')
+        if name:
+            masked.append(f'{name}={MASK}' if has_value else name)
+    return '; '.join(masked)
+
+
+def mask_headers(headers):
+    """Mask credentials in request headers while keeping every header name."""
+    masked = {}
+    for name, value in headers.items():
+        if not isinstance(value, str):
+            masked[name] = value
+        elif name in ('AUTHORIZATION', 'PROXY_AUTHORIZATION'):
+            masked[name] = _mask_credentials(value)
+        elif name == 'COOKIE':
+            masked[name] = _mask_cookies(value)
+        elif is_sensitive_key(name):
+            masked[name] = MASK
+        else:
+            masked[name] = value
+    return masked
+
+
+# MongoDB refuses documents over 16 MiB; keep a margin for the BSON overhead.
+MAX_DOCUMENT_SIZE = 16 * 1024 * 1024 - 64 * 1024
+# Size of each user-supplied field after a document had to be converted to text.
+FALLBACK_TEXT_LIMIT = 1024 * 1024
+USER_SUPPLIED_FIELDS = ('body', 'response', 'headers')
+NOT_STORABLE = '** Could not be stored in MongoDB **'
+
+
+def is_storable(document):
+    try:
+        return len(bson.encode(document)) <= MAX_DOCUMENT_SIZE
+    except Exception:  # noqa: BLE001  (InvalidDocument, OverflowError, RecursionError, ...)
+        return False
+
+
+def _as_text(value):
+    try:
+        text = json.dumps(value, ensure_ascii=True, default=str)
+    except Exception:  # noqa: BLE001
+        return NOT_STORABLE
+    if len(text) > FALLBACK_TEXT_LIMIT:
+        return text[:FALLBACK_TEXT_LIMIT] + '... (truncated)'
+    return text
+
+
+def make_storable(document):
+    """
+    Return a version of ``document`` that MongoDB accepts, or None.
+
+    Request bodies, responses and headers come from the client, so they can contain things BSON
+    can't encode (a NUL byte in a key, integers over 8 bytes, huge or deeply nested data). Those
+    fields are converted to JSON text (or replaced by a marker) so the rest of the log is kept.
+    Only used for documents that failed to insert, so normal logging pays nothing for it.
+    """
+    if is_storable(document):
+        return document
+    safe = dict(document)
+    for field in USER_SUPPLIED_FIELDS:
+        if field in safe:
+            safe[field] = _as_text(safe[field])
+            if is_storable(safe):
+                return safe
+    for field in USER_SUPPLIED_FIELDS:
+        if field in safe:
+            safe[field] = NOT_STORABLE
+    return safe if is_storable(safe) else None
+
+
+RETENTION_INDEX_NAME = 'drf_activity_tracker_retention'
+
+
+def get_retention_seconds():
+    """
+    Seconds to keep logs for (DRF_ACTIVITY_TRACKER_RETENTION_DAYS), None to keep them forever,
+    or False if the setting is invalid.
+    """
+    days = getattr(settings, 'DRF_ACTIVITY_TRACKER_RETENTION_DAYS', None)
+    if days is None:
+        return None
+    if isinstance(days, bool) or not isinstance(days, (int, float)) or days <= 0:
+        return False
+    return max(1, int(days * 24 * 60 * 60))
+
+
+def apply_retention_policy(collection, seconds):
+    """
+    Make MongoDB delete logs older than ``seconds`` (a TTL index on created_time), or stop
+    deleting them when ``seconds`` is None. Only the package's own named index is touched.
+    """
+    existing = collection.index_information().get(RETENTION_INDEX_NAME)
+    if existing is not None and existing.get('expireAfterSeconds') == seconds:
+        return
+    if existing is not None:
+        collection.drop_index(RETENTION_INDEX_NAME)
+    if seconds is not None:
+        collection.create_index([('created_time', ASCENDING)], name=RETENTION_INDEX_NAME,
+                                expireAfterSeconds=seconds)
+
+
+_mongo_client = None
+_mongo_client_pid = None
+_mongo_client_lock = threading.Lock()
+
+
+def get_mongo_client():
+    """
+    Return one MongoClient per process. MongoClient is thread-safe and keeps its own
+    connection pool, so it must be shared instead of being created for every query.
+    It is re-created after a fork because MongoClient is not fork-safe.
+    """
+    global _mongo_client, _mongo_client_pid
+    pid = os.getpid()
+    if _mongo_client is None or _mongo_client_pid != pid:
+        with _mongo_client_lock:
+            if _mongo_client is None or _mongo_client_pid != pid:
+                _mongo_client = MongoClient(settings.DRF_ACTIVITY_TRACKER_MONGO_CONNECTION,
+                                            serverSelectionTimeoutMS=5000)
+                _mongo_client_pid = pid
+    return _mongo_client
 
 
 class MongoConnection(object):
     def __init__(self):
-        client = MongoClient(settings.DRF_ACTIVITY_TRACKER_MONGO_CONNECTION, serverSelectionTimeoutMs=5000)
+        client = get_mongo_client()
 
         self.db = client[settings.DRF_ACTIVITY_TRACKER_MONGO_DB_NAME]
         self.collection = self.db[settings.DRF_ACTIVITY_TRACKER_MONGO_DB_COLLECTION_NAME]
@@ -101,8 +351,14 @@ class MyCollection(MongoConnection):
             filter_params.update({'created_time': time_delta})
         return self.collection.count_documents(filter_params)
 
+    # Only the fields the admin list page and the history APIs show are read, so listing logs
+    # never loads full request/response bodies into memory.
+    ADMIN_LIST_FIELDS = ['url_name', 'user_id', 'status_code', 'created_time', 'execution_time']
+    API_LIST_FIELDS = ['url_name', 'user_id', 'created_time', 'client_ip_address']
+
     def save(self, obj_list):
-        self.collection.insert_many(obj_list)
+        # Unordered: a document MongoDB rejects doesn't stop the others from being stored.
+        self.collection.insert_many(obj_list, ordered=False)
 
     def list(self, user_id=None, url_name=None, status_code=None, time_delta=None, dataset_limit=0, skip=0):
         filter_params = {}
@@ -114,28 +370,29 @@ class MyCollection(MongoConnection):
             filter_params.update({'url_name': url_name})
         if status_code:
             filter_params.update({'status_code': {'$gte': status_code, '$lt': status_code + 100}})
-        return list(self.collection.find(filter_params).sort('created_time', -1).limit(dataset_limit).skip(skip))
+        cursor = self.collection.find(filter_params, projection=self.ADMIN_LIST_FIELDS)
+        return list(cursor.sort('created_time', -1).limit(dataset_limit).skip(skip))
 
     def api_list(self, user_id=None, time_delta=None, url_name=None):
         filter_params = {}
         limit = 1500
-        if hasattr(settings, 'DRF_ACTIVITI_API_LIMIT'):
-            if isinstance(settings.DRF_ACTIVITI_API_LIMIT, (tuple, list)):
-                limit = settings.DRF_ACTIVITI_API_LIMIT
+        api_limit = getattr(settings, 'DRF_ACTIVITI_API_LIMIT', None)
+        if isinstance(api_limit, int) and not isinstance(api_limit, bool):
+            limit = api_limit
         if user_id:
             filter_params.update({'user_id': user_id})
 
         if time_delta:
             filter_params.update({'created_time': time_delta})
 
+        unnecessary_url_names = getattr(settings, 'DRF_ACTIVITI_API_UNNECESSARY_URL_NAME', None)
         if url_name:
             filter_params.update({'url_name': url_name})
+        elif isinstance(unnecessary_url_names, list):
+            filter_params.update({'url_name': {'$nin': unnecessary_url_names}})
 
-        if hasattr(settings, 'DRF_ACTIVITI_API_UNNECESSARY_URL_NAME'):
-            if isinstance(settings.DRF_ACTIVITI_API_UNNECESSARY_URL_NAME, list):
-                filter_params.update({'url_name': {'$nin': settings.DRF_ACTIVITI_API_UNNECESSARY_URL_NAME}})
-
-        return list(self.collection.find(filter_params).sort('created_time', -1).limit(limit))
+        cursor = self.collection.find(filter_params, projection=self.API_LIST_FIELDS)
+        return list(cursor.sort('created_time', -1).limit(limit))
 
     def detail(self, pk):
         try:
@@ -180,16 +437,14 @@ class ParamsHandler:
 
     def get_time_delta(self):
         now = timezone.now()
-        today = now.today()
+        # Day boundaries are taken in the project's TIME_ZONE (aware when USE_TZ=True).
+        local_now = timezone.localtime(now) if timezone.is_aware(now) else now
+        start_of_today = local_now.replace(hour=0, minute=0, second=0, microsecond=0)
         return {
-            'today': {'$lte': now, '$gt': today.replace(hour=0, minute=0, second=0, microsecond=0)},
-            'past_7_days': {'$lte': now,
-                            '$gt': today.replace(hour=0, minute=0, second=0, microsecond=0) - timezone.timedelta(
-                                days=7)},
-            'this_month': {'$lte': today,
-                           '$gt': today.replace(day=1, hour=0, minute=0, second=0, microsecond=0)},
-            'this_year': {'$lte': today,
-                          '$gt': today.replace(month=1, day=1, hour=0, minute=0, second=0, microsecond=0)},
+            'today': {'$lte': now, '$gte': start_of_today},
+            'past_7_days': {'$lte': now, '$gte': start_of_today - timedelta(days=7)},
+            'this_month': {'$lte': now, '$gte': start_of_today.replace(day=1)},
+            'this_year': {'$lte': now, '$gte': start_of_today.replace(month=1, day=1)},
         }.get(self.params.get('created_time'))
 
 
@@ -198,11 +453,10 @@ class CustomPaginator(Paginator):
 
     def __init__(self, dataset, data_count, per_page, orphans=0,
                  allow_empty_first_page=True):
+        # Django >= 5.0 reads attributes set here (e.g. error_messages) in validate_number().
+        super().__init__(dataset, per_page, orphans=orphans, allow_empty_first_page=allow_empty_first_page)
         self.data_count = data_count
         self.dataset = dataset
-        self.per_page = int(per_page)
-        self.orphans = int(orphans)
-        self.allow_empty_first_page = allow_empty_first_page
 
     def page(self, number):
         """Return a Page object for the given 1-based page number."""

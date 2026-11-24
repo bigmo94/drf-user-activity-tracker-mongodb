@@ -8,15 +8,11 @@ if database_log_enabled():
 
     LOG_THREAD_NAME = 'insert_log_into_database'
 
-    already_exists = False
-
-    for t in threading.enumerate():
-        if t.getName() == LOG_THREAD_NAME:
-            already_exists = True
+    already_exists = any(t.name == LOG_THREAD_NAME for t in threading.enumerate())
 
     if not already_exists:
         t = InsertLogIntoDatabase()
         t.daemon = True
-        t.setName(LOG_THREAD_NAME)
+        t.name = LOG_THREAD_NAME
         t.start()
         LOGGER_THREAD = t
